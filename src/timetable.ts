@@ -1,6 +1,6 @@
 import { timetableConfig, type TimetableConfig } from "./config/timetableConfig";
 import { COMPACT_SCREEN_QUERY, TimetableWidget, type OptionalCourseGroup, type PlannerCourse, type TimetableWidgetData } from "./components/timetableWidget";
-import { academicYearOf, studyPosition } from "./domain/academicCalendar";
+import { academicYearOf, seasonOf, seasonOfSemester, studyPosition, type Season } from "./domain/academicCalendar";
 import { EPFL_CALENDAR } from "./data/epflCalendar";
 import type { CloudSync } from "./sync/cloudSync";
 import { AgendaStore, currentSemesterKey, parseSemesterKey, semesterLayout, shiftSemesterKey, type AgendaChange, type AgendaItem } from "./domain/agenda";
@@ -13,8 +13,9 @@ import {
   epflLabelByKey,
   epflPlanByKey,
   epflRoomLecturesByRoom,
-  epflTimetableAddOptions,
+  epflTimetableAddOptionsBySeason,
   reindexCourseRooms,
+  seasonOfCatalogKey,
 } from "./epflCourseCatalog";
 import {
   ALL_SEMESTERS,
@@ -36,6 +37,8 @@ type StoredState = {
   mainStudyByCycle?: Partial<Record<Cycle, string>>;
   activeSemester?: Semester;
   activeTab?: AppTab;
+  // Explore tab: odd (autumn) or even (spring) semesters.
+  exploreSeason?: Season;
   // Autumn of the year the user started BA1, for "My studies".
   startYear?: number;
   addedCourseIds?: string[];
@@ -211,11 +214,12 @@ const buildPlannedLecturesFromPlans = (studyPlans: StudyPlan[]): PlannedLecture[
 const buildPlannedLecturesFromRooms = (
   roomKeys: Set<string>,
   existingLectures: PlannedLecture[],
+  includePlan: (studyPlan: StudyPlan) => boolean = () => true,
 ): PlannedLecture[] => {
   const mergedLectures = new Map(existingLectures.map((lecture) => [lecture.id, lecture]));
 
   roomKeys.forEach((room) => {
-    const entries = epflRoomLecturesByRoom.get(room) ?? [];
+    const entries = (epflRoomLecturesByRoom.get(room) ?? []).filter(({ studyPlan }) => includePlan(studyPlan));
     entries.forEach(({ lecture, studyPlan }) => {
       const lectureKey = buildLectureKey(lecture);
       const existing = mergedLectures.get(lectureKey);
@@ -327,6 +331,8 @@ export class Timetable {
   private readonly lastSemesterByCycle: Record<Cycle, Semester>;
   private activeSemester: Semester;
   private activeTab: AppTab;
+  // Explore tab: odd (autumn) or even (spring) semesters. Opens on the current season until the user picks one.
+  private exploreSeason: Season = seasonOf(new Date());
   private startYear: number;
   private container: HTMLElement | null = null;
   // Account sync (Supabase), when set up: told about every save.
@@ -433,10 +439,15 @@ export class Timetable {
       : this.activeSemester;
     const activeSemesterCourses = plannerCourses.filter((entry) => entry.enabled && entry.semester === shownSemester);
     const plannerPlannedLectures = buildPlannedLecturesFromCourses(activeSemesterCourses);
-    const timetableTabStudyPlans = buildTimetableTabStudyPlans(this.timetableTabSelectedPlanKeys, this.timetableTabSelectedCourseIds);
+    // Explore shows one season at a time: autumn and spring timetables never share a week.
+    const exploreSeason = this.exploreSeason;
+    const inExploreSeason = (studyPlan: StudyPlan): boolean => seasonOfSemester(studyPlan.semester) === exploreSeason;
+    const timetableTabStudyPlans = buildTimetableTabStudyPlans(this.timetableTabSelectedPlanKeys, this.timetableTabSelectedCourseIds)
+      .filter(inExploreSeason);
     const timetableTabLectures = buildPlannedLecturesFromRooms(
       this.timetableTabSelectedRoomKeys,
       buildPlannedLecturesFromPlans(timetableTabStudyPlans),
+      inExploreSeason,
     );
     // The plan board and the weekly schedule both show the user's plan; the timetable tab is a free catalog.
     const isPlanner = this.activeTab !== "timetable";
@@ -446,11 +457,15 @@ export class Timetable {
       ? this.getPlanColorByKey(plannerCourses)
       : buildPlanColorByKeyFromPlans(timetableTabStudyPlans);
 
-    const timetableTabSelectedItems = [
+    const allTimetableTabKeys = [
       ...Array.from(this.timetableTabSelectedPlanKeys).map((planKey) => `plan:${planKey}`),
       ...Array.from(this.timetableTabSelectedCourseIds).map((courseId) => `course:${courseId}`),
       ...Array.from(this.timetableTabSelectedRoomKeys).map((room) => `room:${room}`),
-    ]
+    ];
+    // Rooms have no season of their own: they show in both tabs, with that season's lectures.
+    const keysInSeason = (season: Season): string[] =>
+      allTimetableTabKeys.filter((key) => (seasonOfCatalogKey(key) ?? season) === season);
+    const timetableTabSelectedItems = keysInSeason(exploreSeason)
       .map((key) => ({ key, label: epflLabelByKey.get(key) ?? key }))
       .sort((a, b) => a.label.localeCompare(b.label));
 
@@ -469,8 +484,11 @@ export class Timetable {
       plannerCourses,
       summaryCourses: isPlanner ? activeSemesterCourses.map((entry) => entry.course) : undefined,
       extraCurriculumAddOptions: this.getExtraCurriculumAddOptions(),
-      timetableTabAddOptions: epflTimetableAddOptions,
+      timetableTabAddOptions: epflTimetableAddOptionsBySeason[exploreSeason],
       timetableTabSelectedItems,
+      exploreSeason,
+      exploreSelectionCounts: { autumn: keysInSeason("autumn").length, spring: keysInSeason("spring").length },
+      onChangeExploreSeason: (season: Season) => this.changeExploreSeason(season),
       optionalSemesterGroups,
       collapsedOptionalSemesters: Array.from(this.collapsedOptionalSemesters),
       curriculumPaneScrollTop: this.curriculumPaneScrollTop,
@@ -968,6 +986,11 @@ export class Timetable {
     this.renderIntoContainer();
   }
 
+  private changeExploreSeason(season: Season): void {
+    this.exploreSeason = season;
+    this.renderIntoContainer();
+  }
+
   private renderIntoContainer(): void {
     if (!this.container) {
       return;
@@ -1109,6 +1132,9 @@ export class Timetable {
     if (["studies", "planner", "schedule", "agenda", "timetable"].includes(state.activeTab ?? "")) {
       this.activeTab = state.activeTab as AppTab;
     }
+    if (state.exploreSeason === "autumn" || state.exploreSeason === "spring") {
+      this.exploreSeason = state.exploreSeason;
+    }
     if (typeof state.startYear === "number" && Number.isInteger(state.startYear)) {
       this.startYear = state.startYear;
     }
@@ -1186,6 +1212,7 @@ export class Timetable {
       mainStudyByCycle: { ...this.mainStudyByCycle },
       activeSemester: this.activeSemester,
       activeTab: this.activeTab,
+      exploreSeason: this.exploreSeason,
       startYear: this.startYear,
     };
 

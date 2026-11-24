@@ -2598,6 +2598,23 @@ body.course-dragging .plan-box.drop-valid .plan-box-drop-hint {
     color: var(--accent-ink);
 }
 
+/* Explore: number of items added to each season's timetable. */
+.explore-season-count {
+    min-width: 18px;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: var(--surface-muted);
+    color: var(--ink-3);
+    font-size: 0.72rem;
+    font-variant-numeric: tabular-nums;
+    text-align: center;
+}
+
+.view-switch button.active .explore-season-count {
+    background: var(--surface);
+    color: var(--accent-ink);
+}
+
 /* ==========================================================================
    My studies dashboard
    ========================================================================== */

@@ -102,6 +102,10 @@ export interface TimetableWidgetData {
   extraCurriculumAddOptions: ExtraCurriculumAddOption[];
   timetableTabAddOptions: ExtraCurriculumAddOption[];
   timetableTabSelectedItems: Array<{ key: string; label: string }>;
+  // Explore shows odd (autumn) or even (spring) semesters; counts are the items added in each.
+  exploreSeason: Season;
+  exploreSelectionCounts: Record<Season, number>;
+  onChangeExploreSeason: (season: Season) => void;
   optionalSemesterGroups: OptionalSemesterGroup[];
   collapsedOptionalSemesters: string[];
   curriculumPaneScrollTop: Record<string, number>;
@@ -504,13 +508,26 @@ export class TimetableWidget {
         .toLowerCase();
   }
 
-  private static fuzzyScore(candidate: string, query: string): number {
-    const cleanQuery = TimetableWidget.normalizeSearchValue(query.trim());
-    if (!cleanQuery) {
-      return 0;
-    }
+  // Labels never change, so their normalized form and tokens are computed once, not on every keystroke.
+  private static readonly searchLabelCache = new Map<string, { clean: string; tokens: string[] }>();
 
-    const cleanCandidate = TimetableWidget.normalizeSearchValue(candidate);
+  private static searchLabel(label: string): { clean: string; tokens: string[] } {
+    let entry = TimetableWidget.searchLabelCache.get(label);
+    if (!entry) {
+      const clean = TimetableWidget.normalizeSearchValue(label);
+      entry = { clean, tokens: clean.split(/\s+/).filter(Boolean) };
+      TimetableWidget.searchLabelCache.set(label, entry);
+    }
+    return entry;
+  }
+
+  /** Scores an already-normalized candidate against an already-normalized, non-empty query; -1 means no match. */
+  private static fuzzyScore(
+    candidate: { clean: string; tokens: string[] },
+    cleanQuery: string,
+    queryTokens: string[],
+  ): number {
+    const { clean: cleanCandidate, tokens: candidateTokens } = candidate;
     if (cleanCandidate === cleanQuery) {
       return 1000;
     }
@@ -523,8 +540,6 @@ export class TimetableWidget {
       return 600 - cleanCandidate.length;
     }
 
-    const queryTokens = cleanQuery.split(/\s+/).filter(Boolean);
-    const candidateTokens = cleanCandidate.split(/\s+/).filter(Boolean);
     let tokenMatches = 0;
     queryTokens.forEach((token) => {
       if (candidateTokens.some((candidateToken) => candidateToken.startsWith(token))) {
@@ -558,11 +573,214 @@ export class TimetableWidget {
       return [...options];
     }
 
+    const queryTokens = cleanQuery.split(/\s+/).filter(Boolean);
     return options
-        .map((option) => ({ option, score: TimetableWidget.fuzzyScore(option.label, cleanQuery) }))
+        .map((option) => ({
+          option,
+          score: TimetableWidget.fuzzyScore(TimetableWidget.searchLabel(option.label), cleanQuery, queryTokens),
+        }))
         .filter((entry) => entry.score >= 0)
-        .sort((a, b) => b.score - a.score || a.option.label.localeCompare(b.option.label))
+        .sort((a, b) => b.score - a.score || TimetableWidget.labelCollator.compare(a.option.label, b.option.label))
         .map((entry) => entry.option);
+  }
+
+  private static readonly labelCollator = new Intl.Collator();
+
+  // How many result rows the search dropdown builds at a time; more are added as the list is scrolled.
+  private static readonly SEARCH_RENDER_CHUNK = 60;
+
+  /**
+   * Wires a search input to its floating results list (used by the Explore and Planner "add" boxes).
+   * Only the first rows are built; more are appended on scroll, and arrow keys just move the highlight,
+   * so typing stays fast even with thousands of options.
+   */
+  private wireSearchCombobox(
+    combo: HTMLElement,
+    input: HTMLInputElement,
+    optionsList: HTMLElement,
+    getOptions: () => ExtraCurriculumAddOption[],
+    onPick: (key: string) => void,
+  ): void {
+    let isOpen = false;
+    let activeIndex = -1;
+    let filtered: ExtraCurriculumAddOption[] = [];
+    let rendered = 0;
+    let lastPrefix = "";
+    let isPositioned = false;
+
+    const updateOptionsPosition = (): void => {
+      const rect = input.getBoundingClientRect();
+      optionsList.style.left = `${rect.left}px`;
+      optionsList.style.top = `${rect.bottom + 4}px`;
+      optionsList.style.width = `${rect.width}px`;
+    };
+
+    const bindFloatingListeners = (): void => {
+      if (isPositioned) {
+        return;
+      }
+      isPositioned = true;
+      window.addEventListener("resize", updateOptionsPosition);
+      window.addEventListener("scroll", updateOptionsPosition, true);
+    };
+
+    const unbindFloatingListeners = (): void => {
+      if (!isPositioned) {
+        return;
+      }
+      isPositioned = false;
+      window.removeEventListener("resize", updateOptionsPosition);
+      window.removeEventListener("scroll", updateOptionsPosition, true);
+    };
+
+    const groupOf = (label: string): string => {
+      if (label.startsWith("Plan:")) {
+        return "Plans";
+      }
+      return label.startsWith("Room:") ? "Rooms" : "Courses";
+    };
+
+    const renderMore = (upTo: number): void => {
+      const end = Math.min(filtered.length, upTo);
+      const fragment = document.createDocumentFragment();
+      for (; rendered < end; rendered += 1) {
+        const option = filtered[rendered];
+        const prefix = groupOf(option.label);
+        if (prefix !== lastPrefix) {
+          const header = document.createElement("div");
+          header.className = "extra-curriculum-option-group";
+          header.textContent = prefix;
+          fragment.appendChild(header);
+          lastPrefix = prefix;
+        }
+
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "extra-curriculum-option";
+        button.dataset.index = String(rendered);
+        if (rendered === activeIndex) {
+          button.classList.add("active");
+        }
+        button.textContent = option.label;
+        fragment.appendChild(button);
+      }
+      optionsList.appendChild(fragment);
+    };
+
+    const renderOptions = (): void => {
+      optionsList.replaceChildren();
+      rendered = 0;
+      lastPrefix = "";
+      optionsList.scrollTop = 0;
+
+      if (filtered.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "extra-curriculum-option-empty";
+        empty.textContent = "No matching course or plan";
+        optionsList.appendChild(empty);
+        return;
+      }
+
+      renderMore(TimetableWidget.SEARCH_RENDER_CHUNK);
+    };
+
+    const buttonAt = (index: number): HTMLElement | null =>
+      optionsList.querySelector<HTMLElement>(`.extra-curriculum-option[data-index="${index}"]`);
+
+    const setActive = (index: number): void => {
+      buttonAt(activeIndex)?.classList.remove("active");
+      activeIndex = index;
+      if (activeIndex >= rendered) {
+        renderMore(activeIndex + TimetableWidget.SEARCH_RENDER_CHUNK);
+      }
+      const button = buttonAt(activeIndex);
+      button?.classList.add("active");
+      button?.scrollIntoView({ block: "nearest" });
+    };
+
+    const openOptions = (): void => {
+      if (!isOpen) {
+        isOpen = true;
+        combo.classList.add("open");
+        optionsList.classList.add("open");
+        input.setAttribute("aria-expanded", "true");
+        if (!document.body.contains(optionsList)) {
+          document.body.appendChild(optionsList);
+        }
+        bindFloatingListeners();
+      }
+      updateOptionsPosition();
+      renderOptions();
+    };
+
+    const closeOptions = (): void => {
+      isOpen = false;
+      combo.classList.remove("open");
+      optionsList.classList.remove("open");
+      input.setAttribute("aria-expanded", "false");
+      activeIndex = -1;
+      unbindFloatingListeners();
+      optionsList.remove();
+    };
+
+    /** Re-filters against the current text and shows the results (opening the list if needed). */
+    const refresh = (): void => {
+      filtered = TimetableWidget.filterOptions(getOptions(), input.value);
+      activeIndex = filtered.length > 0 ? 0 : -1;
+      openOptions();
+    };
+
+    const pick = (key: string): void => {
+      input.value = "";
+      onPick(key);
+    };
+
+    // One delegated listener pair for every row, instead of two listeners per button.
+    optionsList.addEventListener("pointerdown", (event) => event.preventDefault());
+    optionsList.addEventListener("click", (event) => {
+      const button = (event.target as HTMLElement).closest<HTMLElement>(".extra-curriculum-option");
+      const option = button ? filtered[Number(button.dataset.index)] : undefined;
+      if (option) {
+        pick(option.key);
+      }
+    });
+    optionsList.addEventListener("scroll", () => {
+      if (rendered < filtered.length && optionsList.scrollTop + optionsList.clientHeight >= optionsList.scrollHeight - 200) {
+        renderMore(rendered + TimetableWidget.SEARCH_RENDER_CHUNK);
+      }
+    });
+
+    input.addEventListener("focus", refresh);
+    input.addEventListener("input", refresh);
+
+    input.addEventListener("keydown", (event) => {
+      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        event.preventDefault();
+        if (!isOpen) {
+          refresh();
+          return;
+        }
+        if (filtered.length > 0) {
+          const step = event.key === "ArrowDown" ? 1 : -1;
+          setActive((activeIndex + step + filtered.length) % filtered.length);
+        }
+      } else if (event.key === "Enter") {
+        if (isOpen && activeIndex >= 0 && filtered[activeIndex]) {
+          event.preventDefault();
+          pick(filtered[activeIndex].key);
+        }
+      } else if (event.key === "Escape") {
+        closeOptions();
+      }
+    });
+
+    combo.addEventListener("focusout", () => {
+      window.setTimeout(() => {
+        if (!combo.contains(document.activeElement) && !optionsList.contains(document.activeElement)) {
+          closeOptions();
+        }
+      }, 0);
+    });
   }
 
   private static semesterRank(semester: Semester): number {
@@ -642,6 +860,8 @@ export class TimetableWidget {
     topBar.appendChild(heading);
     if (tab === "planner" || tab === "schedule") {
       topBar.appendChild(this.createPlannerViewSwitch());
+    } else if (tab === "timetable") {
+      topBar.appendChild(this.createExploreSeasonSwitch());
     }
 
     const workspace = document.createElement("div");
@@ -1148,168 +1368,13 @@ export class TimetableWidget {
     optionsList.className = "extra-curriculum-options";
     optionsList.setAttribute("role", "listbox");
 
-    let isOpen = false;
-    let activeIndex = -1;
-    let filtered = [...this.data.timetableTabAddOptions];
-    let isPositioned = false;
-
-    const ensureOptionsMounted = (): void => {
-      if (!document.body.contains(optionsList)) {
-        document.body.appendChild(optionsList);
-      }
-    };
-
-    const detachOptions = (): void => {
-      if (document.body.contains(optionsList)) {
-        optionsList.remove();
-      }
-    };
-
-    const updateOptionsPosition = (): void => {
-      const rect = input.getBoundingClientRect();
-      optionsList.style.left = `${rect.left}px`;
-      optionsList.style.top = `${rect.bottom + 4}px`;
-      optionsList.style.width = `${rect.width}px`;
-    };
-
-    const bindFloatingListeners = (): void => {
-      if (isPositioned) {
-        return;
-      }
-      isPositioned = true;
-      window.addEventListener("resize", updateOptionsPosition);
-      window.addEventListener("scroll", updateOptionsPosition, true);
-    };
-
-    const unbindFloatingListeners = (): void => {
-      if (!isPositioned) {
-        return;
-      }
-      isPositioned = false;
-      window.removeEventListener("resize", updateOptionsPosition);
-      window.removeEventListener("scroll", updateOptionsPosition, true);
-    };
-
-    const renderOptions = (): void => {
-      optionsList.replaceChildren();
-
-      if (filtered.length === 0) {
-        const empty = document.createElement("div");
-        empty.className = "extra-curriculum-option-empty";
-        empty.textContent = "No matching course or plan";
-        optionsList.appendChild(empty);
-        return;
-      }
-
-      let lastPrefix = "";
-      filtered.forEach((option, index) => {
-        let prefix = "Courses";
-        if (option.label.startsWith("Plan:")) {
-          prefix = "Plans";
-        } else if (option.label.startsWith("Room:")) {
-          prefix = "Rooms";
-        }
-        if (prefix !== lastPrefix) {
-          const header = document.createElement("div");
-          header.className = "extra-curriculum-option-group";
-          header.textContent = prefix;
-          optionsList.appendChild(header);
-          lastPrefix = prefix;
-        }
-
-        const button = document.createElement("button");
-        button.type = "button";
-        button.className = "extra-curriculum-option";
-        if (index === activeIndex) {
-          button.classList.add("active");
-        }
-        button.textContent = option.label;
-
-        button.addEventListener("pointerdown", (event) => event.preventDefault());
-        button.addEventListener("click", () => {
-          input.value = "";
-          this.data.onAddTimetableTabItem(option.key);
-        });
-
-        optionsList.appendChild(button);
-      });
-    };
-
-    const openOptions = (): void => {
-      isOpen = true;
-      combo.classList.add("open");
-      optionsList.classList.add("open");
-      input.setAttribute("aria-expanded", "true");
-      ensureOptionsMounted();
-      updateOptionsPosition();
-      bindFloatingListeners();
-      renderOptions();
-    };
-
-    const closeOptions = (): void => {
-      isOpen = false;
-      combo.classList.remove("open");
-      optionsList.classList.remove("open");
-      input.setAttribute("aria-expanded", "false");
-      activeIndex = -1;
-      unbindFloatingListeners();
-      detachOptions();
-    };
-
-    const updateFilter = (): void => {
-      filtered = TimetableWidget.filterOptions(this.data.timetableTabAddOptions, input.value);
-      activeIndex = filtered.length > 0 ? 0 : -1;
-      if (isOpen) {
-        renderOptions();
-      }
-    };
-
-    input.addEventListener("focus", () => {
-      updateFilter();
-      openOptions();
-    });
-
-    input.addEventListener("input", () => {
-      updateFilter();
-      openOptions();
-    });
-
-    input.addEventListener("keydown", (event) => {
-      if (!isOpen && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
-        updateFilter();
-        openOptions();
-      }
-
-      if (event.key === "ArrowDown") {
-        event.preventDefault();
-        if (filtered.length > 0) {
-          activeIndex = (activeIndex + 1 + filtered.length) % filtered.length;
-          renderOptions();
-        }
-      } else if (event.key === "ArrowUp") {
-        event.preventDefault();
-        if (filtered.length > 0) {
-          activeIndex = (activeIndex - 1 + filtered.length) % filtered.length;
-          renderOptions();
-        }
-      } else if (event.key === "Enter") {
-        if (isOpen && activeIndex >= 0 && filtered[activeIndex]) {
-          event.preventDefault();
-          input.value = "";
-          this.data.onAddTimetableTabItem(filtered[activeIndex].key);
-        }
-      } else if (event.key === "Escape") {
-        closeOptions();
-      }
-    });
-
-    combo.addEventListener("focusout", () => {
-      window.setTimeout(() => {
-        if (!combo.contains(document.activeElement) && !optionsList.contains(document.activeElement)) {
-          closeOptions();
-        }
-      }, 0);
-    });
+    this.wireSearchCombobox(
+      combo,
+      input,
+      optionsList,
+      () => this.data.timetableTabAddOptions,
+      (key) => this.data.onAddTimetableTabItem(key),
+    );
 
     combo.appendChild(input);
     combo.appendChild(optionsList);
@@ -1323,7 +1388,8 @@ export class TimetableWidget {
     if (this.data.timetableTabSelectedItems.length === 0) {
       const empty = document.createElement("div");
       empty.className = "timetable-tab-empty";
-      empty.textContent = "Nothing added yet. Search above to add a study plan, a course or a room.";
+      empty.textContent = `Nothing added to the ${this.data.exploreSeason === "autumn" ? "odd" : "even"} semesters yet. `
+        + "Search above to add a study plan, a course or a room.";
       selection.appendChild(empty);
     } else {
       this.data.timetableTabSelectedItems.forEach((item) => {
@@ -3826,6 +3892,52 @@ export class TimetableWidget {
     return switcher;
   }
 
+  /** Explore: odd semesters (taught in autumn) and even ones (spring) never share a week, so they get a tab each. */
+  private createExploreSeasonSwitch(): HTMLElement {
+    const switcher = document.createElement("div");
+    switcher.className = "view-switch explore-season-switch";
+    switcher.setAttribute("role", "tablist");
+    switcher.setAttribute("aria-label", "Semesters");
+
+    const seasons: Array<{ season: Season; label: string; hint: string; icon: string }> = [
+      { season: "autumn", label: "Odd semesters", hint: "BA1, BA3, BA5, MA1, MA3 · autumn", icon: "fa-leaf" },
+      { season: "spring", label: "Even semesters", hint: "BA2, BA4, BA6, MA2, MA4 · spring", icon: "fa-seedling" },
+    ];
+    seasons.forEach(({ season, label, hint, icon }) => {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.setAttribute("role", "tab");
+      button.title = hint;
+      const selected = this.data.exploreSeason === season;
+      button.classList.toggle("active", selected);
+      button.setAttribute("aria-selected", `${selected}`);
+
+      const iconElement = document.createElement("i");
+      iconElement.className = `fa-solid ${icon}`;
+      iconElement.setAttribute("aria-hidden", "true");
+      const text = document.createElement("span");
+      text.textContent = label;
+      button.append(iconElement, text);
+
+      const count = this.data.exploreSelectionCounts[season];
+      if (count > 0) {
+        const badge = document.createElement("span");
+        badge.className = "explore-season-count";
+        badge.textContent = String(count);
+        badge.setAttribute("aria-label", `${count} added`);
+        button.appendChild(badge);
+      }
+
+      button.addEventListener("click", () => {
+        if (!selected) {
+          this.data.onChangeExploreSeason(season);
+        }
+      });
+      switcher.appendChild(button);
+    });
+    return switcher;
+  }
+
   /** "My studies": the semester the user is in today (from the start year in the sidebar). */
   private createStudiesDashboard(periods: Period[], summary: ScheduleSummary): HTMLElement {
     const dashboard = document.createElement("div");
@@ -5131,163 +5243,13 @@ export class TimetableWidget {
     optionsList.className = "extra-curriculum-options";
     optionsList.setAttribute("role", "listbox");
 
-    let isOpen = false;
-    let activeIndex = -1;
-    let filtered = [...this.data.extraCurriculumAddOptions];
-    let isPositioned = false;
-
-    const ensureOptionsMounted = (): void => {
-      if (!document.body.contains(optionsList)) {
-        document.body.appendChild(optionsList);
-      }
-    };
-
-    const detachOptions = (): void => {
-      if (document.body.contains(optionsList)) {
-        optionsList.remove();
-      }
-    };
-
-    const updateOptionsPosition = (): void => {
-      const rect = input.getBoundingClientRect();
-      optionsList.style.left = `${rect.left}px`;
-      optionsList.style.top = `${rect.bottom + 4}px`;
-      optionsList.style.width = `${rect.width}px`;
-    };
-
-    const bindFloatingListeners = (): void => {
-      if (isPositioned) {
-        return;
-      }
-      isPositioned = true;
-      window.addEventListener("resize", updateOptionsPosition);
-      window.addEventListener("scroll", updateOptionsPosition, true);
-    };
-
-    const unbindFloatingListeners = (): void => {
-      if (!isPositioned) {
-        return;
-      }
-      isPositioned = false;
-      window.removeEventListener("resize", updateOptionsPosition);
-      window.removeEventListener("scroll", updateOptionsPosition, true);
-    };
-
-    const renderOptions = (): void => {
-      optionsList.replaceChildren();
-
-      if (filtered.length === 0) {
-        const empty = document.createElement("div");
-        empty.className = "extra-curriculum-option-empty";
-        empty.textContent = "No matching course or plan";
-        optionsList.appendChild(empty);
-        return;
-      }
-
-      let lastPrefix = "";
-      filtered.forEach((option, index) => {
-        const prefix = option.label.startsWith("Plan:") ? "Plans" : "Courses";
-        if (prefix !== lastPrefix) {
-          const header = document.createElement("div");
-          header.className = "extra-curriculum-option-group";
-          header.textContent = prefix;
-          optionsList.appendChild(header);
-          lastPrefix = prefix;
-        }
-
-        const button = document.createElement("button");
-        button.type = "button";
-        button.className = "extra-curriculum-option";
-        if (index === activeIndex) {
-          button.classList.add("active");
-        }
-        button.textContent = option.label;
-
-        button.addEventListener("pointerdown", (event) => event.preventDefault());
-        button.addEventListener("click", () => {
-          input.value = "";
-          this.data.onAddExtraCurriculumItem(option.key);
-        });
-
-        optionsList.appendChild(button);
-      });
-    };
-
-    const openOptions = (): void => {
-      isOpen = true;
-      combo.classList.add("open");
-      optionsList.classList.add("open");
-      input.setAttribute("aria-expanded", "true");
-      ensureOptionsMounted();
-      updateOptionsPosition();
-      bindFloatingListeners();
-      renderOptions();
-    };
-
-    const closeOptions = (): void => {
-      isOpen = false;
-      combo.classList.remove("open");
-      optionsList.classList.remove("open");
-      input.setAttribute("aria-expanded", "false");
-      activeIndex = -1;
-      unbindFloatingListeners();
-      detachOptions();
-    };
-
-    const updateFilter = (): void => {
-      filtered = TimetableWidget.filterOptions(this.data.extraCurriculumAddOptions, input.value);
-      activeIndex = filtered.length > 0 ? 0 : -1;
-      if (isOpen) {
-        renderOptions();
-      }
-    };
-
-    input.addEventListener("focus", () => {
-      updateFilter();
-      openOptions();
-    });
-
-    input.addEventListener("input", () => {
-      updateFilter();
-      openOptions();
-    });
-
-    input.addEventListener("keydown", (event) => {
-      if (!isOpen && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
-        updateFilter();
-        openOptions();
-      }
-
-      if (event.key === "ArrowDown") {
-        event.preventDefault();
-        if (filtered.length > 0) {
-          activeIndex = (activeIndex + 1 + filtered.length) % filtered.length;
-          renderOptions();
-        }
-      } else if (event.key === "ArrowUp") {
-        event.preventDefault();
-        if (filtered.length > 0) {
-          activeIndex = (activeIndex - 1 + filtered.length) % filtered.length;
-          renderOptions();
-        }
-      } else if (event.key === "Enter") {
-        if (isOpen && activeIndex >= 0 && filtered[activeIndex]) {
-          event.preventDefault();
-          input.value = "";
-          this.data.onAddExtraCurriculumItem(filtered[activeIndex].key);
-        }
-      } else if (event.key === "Escape") {
-        closeOptions();
-      }
-    });
-
-    combo.addEventListener("focusout", () => {
-      window.setTimeout(() => {
-        if (!combo.contains(document.activeElement) && !optionsList.contains(document.activeElement)) {
-          closeOptions();
-        }
-      }, 0);
-    });
+    this.wireSearchCombobox(
+      combo,
+      input,
+      optionsList,
+      () => this.data.extraCurriculumAddOptions,
+      (key) => this.data.onAddExtraCurriculumItem(key),
+    );
 
     combo.appendChild(input);
     combo.appendChild(optionsList);

@@ -24,6 +24,7 @@ const SECTION_NAMES = Object.keys(SECTIONS) as Section[];
 const DEVICE_ONLY_PLANNER_FIELDS = [
   "activeSemester",
   "activeTab",
+  "exploreSeason",
   "collapsedOptionalSemesters",
   "openedOptionalGroups",
   "timetableTabSelectedPlanKeys",

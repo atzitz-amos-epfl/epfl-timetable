@@ -13,6 +13,10 @@ export const seasonOf = (date: Date): Season => {
   return month >= 7 || month === 0 ? "autumn" : "spring";
 };
 
+/** Odd semesters (BA1, BA3, ..., MA3) are taught in autumn, even ones in spring. */
+export const seasonOfSemester = (semester: Semester): Season =>
+  Number.parseInt(semester.slice(2), 10) % 2 === 1 ? "autumn" : "spring";
+
 /** "Autumn 2026–27" */
 export const seasonLabel = (season: Season, academicYear: number): string =>
   `${season === "autumn" ? "Autumn" : "Spring"} ${academicYear}–${String((academicYear + 1) % 100).padStart(2, "0")}`;
