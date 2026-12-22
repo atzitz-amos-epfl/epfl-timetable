@@ -6,7 +6,7 @@ Plan your EPFL studies semester by semester and see your weekly schedule.
 
 - **My studies**: your current semester at a glance (today's classes, courses, credits, progress), based on the year you started.
 - **Planner**: your bachelor and master by semester; move courses between semesters, pick sections and SHS courses, load courses from other plans, and see the weekly schedule with conflicts.
-- **Explore**: search any study plan, course or room and see its timetable.
+- **Explore**: search any study plan, course or room and see its timetable. The odd/even semester tabs only choose which season the timetable shows; the search always covers both.
 - **Agenda**: series, labs, exams and notes on the EPFL academic calendar, as a calendar or course by course; share a course's workload as JSON.
 - Correct outdated course data by hand; everything is saved in your browser.
 - **Sync** (optional): sign in with an email and a password to use the same data on your phone and other devices.

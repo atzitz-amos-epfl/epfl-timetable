@@ -13,7 +13,7 @@ import {
   epflLabelByKey,
   epflPlanByKey,
   epflRoomLecturesByRoom,
-  epflTimetableAddOptionsBySeason,
+  epflTimetableAddOptions,
   reindexCourseRooms,
   seasonOfCatalogKey,
 } from "./epflCourseCatalog";
@@ -331,7 +331,8 @@ export class Timetable {
   private readonly lastSemesterByCycle: Record<Cycle, Semester>;
   private activeSemester: Semester;
   private activeTab: AppTab;
-  // Explore tab: odd (autumn) or even (spring) semesters. Opens on the current season until the user picks one.
+  // Explore tab: whether the weekly grid shows odd (autumn) or even (spring) semesters. Searching and adding
+  // always cover both. Opens on the current season until the user picks one.
   private exploreSeason: Season = seasonOf(new Date());
   private startYear: number;
   private container: HTMLElement | null = null;
@@ -439,7 +440,7 @@ export class Timetable {
       : this.activeSemester;
     const activeSemesterCourses = plannerCourses.filter((entry) => entry.enabled && entry.semester === shownSemester);
     const plannerPlannedLectures = buildPlannedLecturesFromCourses(activeSemesterCourses);
-    // Explore shows one season at a time: autumn and spring timetables never share a week.
+    // The Explore grid shows one season at a time: autumn and spring timetables never share a week.
     const exploreSeason = this.exploreSeason;
     const inExploreSeason = (studyPlan: StudyPlan): boolean => seasonOfSemester(studyPlan.semester) === exploreSeason;
     const timetableTabStudyPlans = buildTimetableTabStudyPlans(this.timetableTabSelectedPlanKeys, this.timetableTabSelectedCourseIds)
@@ -463,10 +464,10 @@ export class Timetable {
       ...Array.from(this.timetableTabSelectedRoomKeys).map((room) => `room:${room}`),
     ];
     // Rooms have no season of their own: they show in both tabs, with that season's lectures.
-    const keysInSeason = (season: Season): string[] =>
-      allTimetableTabKeys.filter((key) => (seasonOfCatalogKey(key) ?? season) === season);
-    const timetableTabSelectedItems = keysInSeason(exploreSeason)
-      .map((key) => ({ key, label: epflLabelByKey.get(key) ?? key }))
+    const countInSeason = (season: Season): number =>
+      allTimetableTabKeys.filter((key) => (seasonOfCatalogKey(key) ?? season) === season).length;
+    const timetableTabSelectedItems = allTimetableTabKeys
+      .map((key) => ({ key, label: epflLabelByKey.get(key) ?? key, season: seasonOfCatalogKey(key) }))
       .sort((a, b) => a.label.localeCompare(b.label));
 
     const data: TimetableWidgetData = {
@@ -484,10 +485,10 @@ export class Timetable {
       plannerCourses,
       summaryCourses: isPlanner ? activeSemesterCourses.map((entry) => entry.course) : undefined,
       extraCurriculumAddOptions: this.getExtraCurriculumAddOptions(),
-      timetableTabAddOptions: epflTimetableAddOptionsBySeason[exploreSeason],
+      timetableTabAddOptions: epflTimetableAddOptions,
       timetableTabSelectedItems,
       exploreSeason,
-      exploreSelectionCounts: { autumn: keysInSeason("autumn").length, spring: keysInSeason("spring").length },
+      exploreSelectionCounts: { autumn: countInSeason("autumn"), spring: countInSeason("spring") },
       onChangeExploreSeason: (season: Season) => this.changeExploreSeason(season),
       optionalSemesterGroups,
       collapsedOptionalSemesters: Array.from(this.collapsedOptionalSemesters),

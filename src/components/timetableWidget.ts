@@ -101,7 +101,8 @@ export interface TimetableWidgetData {
   summaryCourses?: Course[];
   extraCurriculumAddOptions: ExtraCurriculumAddOption[];
   timetableTabAddOptions: ExtraCurriculumAddOption[];
-  timetableTabSelectedItems: Array<{ key: string; label: string }>;
+  // season: null for rooms, which show in both seasons.
+  timetableTabSelectedItems: Array<{ key: string; label: string; season: Season | null }>;
   // Explore shows odd (autumn) or even (spring) semesters; counts are the items added in each.
   exploreSeason: Season;
   exploreSelectionCounts: Record<Season, number>;
@@ -1388,8 +1389,7 @@ export class TimetableWidget {
     if (this.data.timetableTabSelectedItems.length === 0) {
       const empty = document.createElement("div");
       empty.className = "timetable-tab-empty";
-      empty.textContent = `Nothing added to the ${this.data.exploreSeason === "autumn" ? "odd" : "even"} semesters yet. `
-        + "Search above to add a study plan, a course or a room.";
+      empty.textContent = "Nothing added yet. Search above to add a study plan, a course or a room.";
       selection.appendChild(empty);
     } else {
       this.data.timetableTabSelectedItems.forEach((item) => {
@@ -1399,6 +1399,16 @@ export class TimetableWidget {
         const label = document.createElement("span");
         label.className = "timetable-tab-selection-label";
         label.textContent = item.label;
+
+        // Added, but taught in the season the timetable isn't showing: say where to find it.
+        const isHidden = item.season !== null && item.season !== this.data.exploreSeason;
+        row.classList.toggle("other-season", isHidden);
+        if (isHidden) {
+          const where = document.createElement("span");
+          where.className = "timetable-tab-selection-where";
+          where.textContent = `Shown in ${item.season === "autumn" ? "odd" : "even"} semesters`;
+          label.appendChild(where);
+        }
 
         const remove = document.createElement("button");
         remove.type = "button";
@@ -3892,12 +3902,15 @@ export class TimetableWidget {
     return switcher;
   }
 
-  /** Explore: odd semesters (taught in autumn) and even ones (spring) never share a week, so they get a tab each. */
+  /**
+   * Explore: odd semesters (taught in autumn) and even ones (spring) never share a week, so the timetable shows
+   * one or the other. It only filters the timetable: anything can be searched and added from both.
+   */
   private createExploreSeasonSwitch(): HTMLElement {
     const switcher = document.createElement("div");
     switcher.className = "view-switch explore-season-switch";
     switcher.setAttribute("role", "tablist");
-    switcher.setAttribute("aria-label", "Semesters");
+    switcher.setAttribute("aria-label", "Semesters shown in the timetable");
 
     const seasons: Array<{ season: Season; label: string; hint: string; icon: string }> = [
       { season: "autumn", label: "Odd semesters", hint: "BA1, BA3, BA5, MA1, MA3 · autumn", icon: "fa-leaf" },

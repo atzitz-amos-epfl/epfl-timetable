@@ -70,22 +70,6 @@ export const seasonOfCatalogKey = (key: string): Season | null => {
   return match ? seasonOfSemester(match[1] as Semester) : null;
 };
 
-// The Explore tab shows odd (autumn) and even (spring) semesters apart: its search only offers that season's
-// plans and courses, and the rooms that have lectures in it.
-export const epflTimetableAddOptionsBySeason: Record<Season, Array<{ key: string; label: string }>> = {
-  autumn: [],
-  spring: [],
-};
-(["autumn", "spring"] as const).forEach((season) => {
-  epflTimetableAddOptionsBySeason[season] = [
-    ...epflAddOptions.filter((option) => seasonOfCatalogKey(option.key) === season),
-    ...epflRoomAddOptions.filter((option) =>
-      (epflRoomLecturesByRoom.get(option.key.slice("room:".length)) ?? [])
-        .some(({ studyPlan }) => seasonOfSemester(studyPlan.semester) === season),
-    ),
-  ];
-});
-
 /** Re-files a course's lectures under their rooms after its slots were edited (see CourseEditStore). */
 export const reindexCourseRooms = (courseId: string, course: Course): void => {
   const studyPlan = epflPlanByKey.get(courseId.split("|")[0] ?? "");
