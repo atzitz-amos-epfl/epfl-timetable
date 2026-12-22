@@ -8,9 +8,13 @@ What it collects
     Each placeholder becomes a "choice": the student takes exactly one of its courses.
 
 Timetables
-  The coursebook only shows the timetable of the semester being taught (autumn now). When a page
-  has no timetable, the one from the previous output is kept and the course is flagged
-  "timetable": "previous" so the app can say so.
+  The coursebook publishes the spring timetables around the end of the autumn semester. When a page
+  has no timetable, the one from the previous output is kept. It is flagged "timetable": "previous"
+  if it dates from an earlier academic year, so the app can say so.
+
+Nothing is lost between runs
+  Whatever a run does not find (a page that fails to load, a course or semester that is gone from the
+  study plans) is kept from the previous output and listed at the end.
 
 Usage (from the py/ directory)
   py -3 scraper.py                              # full scrape, writes epfl_data.json
@@ -298,9 +302,12 @@ def plan_id(domain: str, slug: str, used: dict[str, str]) -> str:
 
 
 class Scraper:
-    def __init__(self, http: Http, previous: dict[str, list[dict]]) -> None:
+    def __init__(self, http: Http, previous: dict) -> None:
         self.http = http
-        self.previous_timetables = previous
+        self.previous_courses: dict[str, dict] = previous.get("courses", {})
+        self.previous_timetables = load_previous_timetables(previous)
+        # Timetables scraped earlier in the same academic year are still up to date.
+        self.same_year = academic_year(previous.get("scrapedAt")) == academic_year(now_iso())
         self.data = Dataset()
         self.course_pages_done: set[str] = set()
 
@@ -330,12 +337,15 @@ class Scraper:
                 lectures, prerequisites = parse_course_page(self.http.get(line.coursebook_url))
             except Exception as error:  # keep going: one broken page must not lose the whole run
                 print(f"    ! {key}: {error}")
-                lectures, prerequisites = [], ""
+                lectures, prerequisites = [], self.previous_courses.get(key, {}).get("prerequisites", "")
             course["prerequisites"] = prerequisites
             if lectures:
                 course["lectures"], course["timetable"] = lectures, "current"
             elif self.previous_timetables.get(key):
-                course["lectures"], course["timetable"] = self.previous_timetables[key], "previous"
+                was_current = self.previous_courses.get(key, {}).get("timetable") == "current"
+                course["lectures"] = self.previous_timetables[key]
+                course["timetable"] = "current" if was_current and self.same_year else "previous"
+                print(f"    = {key}: no timetable on the page, kept the old one")
         return key
 
     def scrape_shs(self) -> dict[str, str]:
@@ -405,7 +415,43 @@ class Scraper:
         return block_semesters.get(line.title) or block_semesters.get(title)
 
 
-def load_previous_timetables() -> dict[str, list[dict]]:
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def academic_year(timestamp: str | None) -> int | None:
+    """Year in which the academic year of an ISO timestamp started (it turns over in August)."""
+    if not timestamp:
+        return None
+    date = datetime.fromisoformat(timestamp)
+    return date.year if date.month >= 8 else date.year - 1
+
+
+def keep_missing(data: Dataset, previous: dict) -> list[str]:
+    """Copies everything the new data lacks from the previous output. Returns what was kept."""
+    kept = []
+    for pid, old_plan in previous.get("plans", {}).items():
+        plan = data.plans.get(pid)
+        if plan is None or not plan["semesters"]:
+            data.plans[pid] = old_plan
+            kept.append(f"plan {pid}")
+            continue
+        for semester, entries in old_plan["semesters"].items():
+            if not plan["semesters"].get(semester):
+                plan["semesters"][semester] = entries
+                kept.append(f"plan {pid} {semester}")
+    for choice_id, choice in previous.get("choices", {}).items():
+        if choice_id not in data.choices:
+            data.choices[choice_id] = choice
+            kept.append(f"choice {choice_id}")
+    for key, course in previous.get("courses", {}).items():
+        if key not in data.courses:
+            data.courses[key] = course
+            kept.append(f"course {key}")
+    return kept
+
+
+def load_previous_timetables(previous: dict) -> dict[str, list[dict]]:
     """Timetables from the last run (new format) or the old scraper output, by course key."""
     timetables: dict[str, list[dict]] = {}
     if LEGACY_FILE.exists():
@@ -417,10 +463,9 @@ def load_previous_timetables() -> dict[str, list[dict]]:
                          "rooms": sorted(set(l.get("rooms", [])))}
                         for l in course["lectures"]
                     ]
-    if OUTPUT_FILE.exists():
-        for key, course in json.loads(OUTPUT_FILE.read_text(encoding="utf-8")).get("courses", {}).items():
-            if course.get("lectures"):
-                timetables[key] = course["lectures"]
+    for key, course in previous.get("courses", {}).items():
+        if course.get("lectures"):
+            timetables[key] = course["lectures"]
     return timetables
 
 
@@ -432,7 +477,9 @@ def main() -> None:
     args = parser.parse_args()
 
     http = Http(args.cache_dir)
-    scraper = Scraper(http, load_previous_timetables())
+    previous_file = args.output if args.output.exists() else OUTPUT_FILE
+    previous = json.loads(previous_file.read_text(encoding="utf-8")) if previous_file.exists() else {}
+    scraper = Scraper(http, previous)
     started = time.time()
 
     programmes = discover_programmes(http)
@@ -440,7 +487,6 @@ def main() -> None:
 
     block_semesters = scraper.scrape_shs()
 
-    previous = json.loads(args.output.read_text(encoding="utf-8")) if args.only and args.output.exists() else None
     used_ids: dict[str, str] = {}
     for domain, slug, title in programmes:
         if slug == SHS_SLUG:
@@ -462,21 +508,23 @@ def main() -> None:
             {"course": key, "group": "SHS", "optional": True} for key in choice["options"]
         )
 
-    if previous:  # --only: keep the plans and courses that were not re-scraped
-        for pid, plan in previous.get("plans", {}).items():
-            scraper.data.plans.setdefault(pid, plan)
-        for key, course in previous.get("courses", {}).items():
-            scraper.data.courses.setdefault(key, course)
+    kept = keep_missing(scraper.data, previous)
 
     output = {
         "schemaVersion": 2,
-        "scrapedAt": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "scrapedAt": now_iso(),
         "source": BASE_URL,
         "courses": dict(sorted(scraper.data.courses.items())),
         "choices": dict(sorted(scraper.data.choices.items())),
         "plans": dict(sorted(scraper.data.plans.items(), key=lambda item: item[0].lower())),
     }
-    args.output.write_text(json.dumps(output, ensure_ascii=False, indent=1), encoding="utf-8")
+    # Write next to the target first: an interrupted write must not destroy the previous output.
+    partial = args.output.with_suffix(".tmp")
+    partial.write_text(json.dumps(output, ensure_ascii=False, indent=1), encoding="utf-8")
+    partial.replace(args.output)
+
+    if kept and not args.only:
+        print(f"\nNot found this time, kept from the previous output: {', '.join(kept)}")
 
     timetables = [course["timetable"] for course in scraper.data.courses.values()]
     print(

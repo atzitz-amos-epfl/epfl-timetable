@@ -21,9 +21,16 @@ Needs `requests` and `beautifulsoup4`.
    timetable and prerequisites.
 4. Builds the SHS choices (see below).
 
-The coursebook only publishes the timetable of the semester being taught. When a page has none (spring
-courses during the autumn), the timetable from the previous output is kept and the course is marked
-`"timetable": "previous"`; the app tags it "old timetable".
+The coursebook publishes the spring timetables around the end of the autumn semester.
+
+A run never loses data. What it doesn't find is kept from the previous output:
+
+- A page without a timetable keeps the old one. It is marked `"timetable": "previous"` (the app tags it
+  "old timetable") if it dates from an earlier academic year.
+- Plans, semesters and courses that failed to load or are gone from the study plans are kept as they were,
+  and listed at the end of the run.
+
+Use a new `--cache-dir` for each update: pages already in the cache are never downloaded again.
 
 ## SHS
 
